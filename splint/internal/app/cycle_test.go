@@ -20,10 +20,12 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"github.com/spf13/pflag"
 
 	"github.com/HT4w5/webmedkit/splint/internal/domain"
 	"github.com/HT4w5/webmedkit/splint/internal/firewall"
 	"github.com/HT4w5/webmedkit/splint/internal/firewall/firewalltest"
+	"github.com/HT4w5/webmedkit/splint/internal/firewall/nft"
 )
 
 // Primary seam: the update cycle driven against a fake report endpoint
@@ -241,7 +243,9 @@ func newTestUpdater(t *testing.T, srv *docServer) (*Updater, *firewalltest.Stub,
 	return newTestUpdaterCfg(t, srv, defaultPolicy())
 }
 
-func newTestUpdaterCfg(t *testing.T, srv *docServer, p domain.Policy) (*Updater, *firewalltest.Stub, *logCapture) {
+// newTestUpdaterCfg builds the update-cycle fixture; the optional log
+// level narrows the captured logger (default: trace, so debug lines land).
+func newTestUpdaterCfg(t *testing.T, srv *docServer, p domain.Policy, level ...zerolog.Level) (*Updater, *firewalltest.Stub, *logCapture) {
 	t.Helper()
 	fetcher, err := NewFetcher(srv.URL)
 	if err != nil {
@@ -249,7 +253,11 @@ func newTestUpdaterCfg(t *testing.T, srv *docServer, p domain.Policy) (*Updater,
 	}
 	stub := &firewalltest.Stub{}
 	logs := &logCapture{}
-	u, err := New(fetcher, []firewall.Point{{Label: "current", Driver: stub}}, p, DefaultInterval, zerolog.New(logs))
+	logLevel := zerolog.TraceLevel
+	if len(level) > 0 {
+		logLevel = level[0]
+	}
+	u, err := New(fetcher, []firewall.Point{{Label: "current", Driver: stub}}, p, DefaultInterval, zerolog.New(logs).Level(logLevel))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -269,26 +277,42 @@ func policyIgnoring(stances ...firewall.Stance) domain.Policy {
 	return domain.NewPolicy(nil, true, stances)
 }
 
+// allPenalties is the closed Penalty vocabulary in canonical order.
+var allPenalties = []firewall.Stance{
+	firewall.StanceDrop,
+	firewall.StanceReject,
+	firewall.StanceLimitPktRate,
+	firewall.StanceLimitBandwidth,
+	firewall.StanceLimitReqRate,
+}
+
+// ignoredPenaltiesFromNftFlags resolves the nftables factory's Penalty
+// filter flags through the real seam, returning the normalized ignored
+// set the command feeds the compile policy.
+func ignoredPenaltiesFromNftFlags(t *testing.T, args ...string) []firewall.Stance {
+	t.Helper()
+	f := nft.NewFactory()
+	fs := pflag.NewFlagSet("splint", pflag.ContinueOnError)
+	f.BindFlags(fs)
+	if err := fs.Parse(args); err != nil {
+		t.Fatalf("parse %v: %v", args, err)
+	}
+	if err := f.Validate(); err != nil {
+		t.Fatalf("Validate %v: %v", args, err)
+	}
+	return f.IgnoredPenalties()
+}
+
 // policyEnforcing is the default policy with the nftables driver's
-// enforcement allowlist converted to its complement as the ignored
-// set, matching the factory's conversion.
-func policyEnforcing(candidates ...firewall.Stance) domain.Policy {
-	allowed := make(map[firewall.Stance]bool, len(candidates))
-	for _, s := range candidates {
-		allowed[s] = true
+// enforcement allowlist parsed and converted to its ignored set by the
+// real factory flag seam.
+func policyEnforcing(t *testing.T, candidates ...firewall.Stance) domain.Policy {
+	t.Helper()
+	names := make([]string, len(candidates))
+	for i, s := range candidates {
+		names[i] = string(s)
 	}
-	var ignored []firewall.Stance
-	for _, s := range []firewall.Stance{
-		firewall.StanceDrop,
-		firewall.StanceReject,
-		firewall.StanceLimitPktRate,
-		firewall.StanceLimitBandwidth,
-		firewall.StanceLimitReqRate,
-	} {
-		if !allowed[s] {
-			ignored = append(ignored, s)
-		}
-	}
+	ignored := ignoredPenaltiesFromNftFlags(t, "--nft-enforce-penalties", strings.Join(names, ","))
 	return domain.NewPolicy(nil, true, ignored)
 }
 
@@ -673,18 +697,12 @@ func TestUpdateCyclePenaltyMapping(t *testing.T) {
 // merge entries, so surviving recommendations resolve as if they were
 // absent, and validation precedes the filter which precedes exclusion.
 func TestUpdateCycleIgnoresReportsBeforeTheMerge(t *testing.T) {
-	allPenalties := []firewall.Stance{
-		firewall.StanceDrop,
-		firewall.StanceReject,
-		firewall.StanceLimitPktRate,
-		firewall.StanceLimitBandwidth,
-		firewall.StanceLimitReqRate,
-	}
 	tests := []struct {
 		name        string
 		ignore      []firewall.Stance
 		reports     []reportSpec
 		wantRules   []firewall.BanRule
+		wantIgnored int
 		wantSkipped int
 	}{
 		{
@@ -693,7 +711,8 @@ func TestUpdateCycleIgnoresReportsBeforeTheMerge(t *testing.T) {
 			reports: []reportSpec{
 				{target: "203.0.113.7/32", action: domain.PenaltyLimitBandwidth, rate: json.Number("1000000")},
 			},
-			wantRules: []firewall.BanRule{},
+			wantRules:   []firewall.BanRule{},
+			wantIgnored: 1,
 		},
 		{
 			name:   "an ignored limit-req-rate never reaches the driver to be declined",
@@ -701,7 +720,8 @@ func TestUpdateCycleIgnoresReportsBeforeTheMerge(t *testing.T) {
 			reports: []reportSpec{
 				{target: "203.0.113.7/32", action: domain.PenaltyLimitReqRate, rate: json.Number("300")},
 			},
-			wantRules: []firewall.BanRule{},
+			wantRules:   []firewall.BanRule{},
+			wantIgnored: 1,
 		},
 		{
 			name:   "ignoring all five penalty types compiles to an empty ruleset",
@@ -713,7 +733,8 @@ func TestUpdateCycleIgnoresReportsBeforeTheMerge(t *testing.T) {
 				{target: "203.0.113.8/32", action: domain.PenaltyLimitBandwidth, rate: json.Number("5000")},
 				{target: "198.51.100.8/32", action: domain.PenaltyLimitReqRate, rate: json.Number("30")},
 			},
-			wantRules: []firewall.BanRule{},
+			wantRules:   []firewall.BanRule{},
+			wantIgnored: 5,
 		},
 		{
 			name:   "ignoring a strictly stronger tie leaves the surviving recommendation",
@@ -722,7 +743,8 @@ func TestUpdateCycleIgnoresReportsBeforeTheMerge(t *testing.T) {
 				{target: "203.0.113.7/32", action: domain.PenaltyDrop},
 				{target: "203.0.113.7/32", action: domain.PenaltyReject},
 			},
-			wantRules: []firewall.BanRule{banRule(firewall.StanceReject, nil, "203.0.113.7/32")},
+			wantRules:   []firewall.BanRule{banRule(firewall.StanceReject, nil, "203.0.113.7/32")},
+			wantIgnored: 1,
 		},
 		{
 			name:   "ignoring a weaker tie leaves the stronger recommendation",
@@ -731,7 +753,8 @@ func TestUpdateCycleIgnoresReportsBeforeTheMerge(t *testing.T) {
 				{target: "203.0.113.7/32", action: domain.PenaltyDrop},
 				{target: "203.0.113.7/32", action: domain.PenaltyReject},
 			},
-			wantRules: []firewall.BanRule{dropRule("203.0.113.7/32")},
+			wantRules:   []firewall.BanRule{dropRule("203.0.113.7/32")},
+			wantIgnored: 1,
 		},
 		{
 			name:   "an ignored limit dimension does not suppress the surviving combined limits",
@@ -745,15 +768,17 @@ func TestUpdateCycleIgnoresReportsBeforeTheMerge(t *testing.T) {
 				banRule(firewall.StanceLimitPktRate, ratePtr(100), "203.0.113.7/32"),
 				banRule(firewall.StanceLimitBandwidth, ratePtr(5000), "203.0.113.7/32"),
 			},
+			wantIgnored: 1,
 		},
 		{
-			name:   "an ignored narrower report carves no exception under a broader ban",
+			name:   "an ignored narrower report carves no exception under a broader Ban rule",
 			ignore: []firewall.Stance{firewall.StanceLimitPktRate},
 			reports: []reportSpec{
 				{target: "203.0.0.0/16", action: domain.PenaltyDrop},
 				{target: "203.0.113.7/32", action: domain.PenaltyLimitPktRate, rate: json.Number("10")},
 			},
-			wantRules: []firewall.BanRule{dropRule("203.0.0.0/16")},
+			wantRules:   []firewall.BanRule{dropRule("203.0.0.0/16")},
+			wantIgnored: 1,
 		},
 		{
 			name:   "ignoring a broader report leaves the narrower recommendation",
@@ -762,7 +787,8 @@ func TestUpdateCycleIgnoresReportsBeforeTheMerge(t *testing.T) {
 				{target: "203.0.0.0/16", action: domain.PenaltyDrop},
 				{target: "203.0.113.7/32", action: domain.PenaltyReject},
 			},
-			wantRules: []firewall.BanRule{banRule(firewall.StanceReject, nil, "203.0.113.7/32")},
+			wantRules:   []firewall.BanRule{banRule(firewall.StanceReject, nil, "203.0.113.7/32")},
+			wantIgnored: 1,
 		},
 		{
 			name:   "a malformed report stays skipped even when its penalty is ignored",
@@ -771,6 +797,7 @@ func TestUpdateCycleIgnoresReportsBeforeTheMerge(t *testing.T) {
 				{target: "203.0.113.7/32", action: domain.PenaltyLimitPktRate, rate: nil},
 			},
 			wantRules:   []firewall.BanRule{},
+			wantIgnored: 0,
 			wantSkipped: 1,
 		},
 		{
@@ -780,6 +807,7 @@ func TestUpdateCycleIgnoresReportsBeforeTheMerge(t *testing.T) {
 				{target: "not-a-prefix", action: domain.PenaltyLimitPktRate, rate: json.Number("100")},
 			},
 			wantRules:   []firewall.BanRule{},
+			wantIgnored: 0,
 			wantSkipped: 1,
 		},
 		{
@@ -788,7 +816,8 @@ func TestUpdateCycleIgnoresReportsBeforeTheMerge(t *testing.T) {
 			reports: []reportSpec{
 				{target: "10.0.0.5/32", action: domain.PenaltyDrop},
 			},
-			wantRules: []firewall.BanRule{},
+			wantRules:   []firewall.BanRule{},
+			wantIgnored: 1,
 		},
 		{
 			name:   "a fully excluded target whose penalty is not ignored stays skipped",
@@ -797,6 +826,7 @@ func TestUpdateCycleIgnoresReportsBeforeTheMerge(t *testing.T) {
 				{target: "10.0.0.5/32", action: domain.PenaltyDrop},
 			},
 			wantRules:   []firewall.BanRule{},
+			wantIgnored: 0,
 			wantSkipped: 1,
 		},
 	}
@@ -806,7 +836,7 @@ func TestUpdateCycleIgnoresReportsBeforeTheMerge(t *testing.T) {
 			srv.serve(http.StatusOK, fixture(t, func(t *testing.T, doc map[string]any) {
 				setReports(t, doc, tt.reports)
 			}))
-			u, stub, _ := newTestUpdaterCfg(t, srv, policyIgnoring(tt.ignore...))
+			u, stub, logs := newTestUpdaterCfg(t, srv, policyIgnoring(tt.ignore...))
 
 			skips, err := u.Update(context.Background())
 			if err != nil {
@@ -816,6 +846,18 @@ func TestUpdateCycleIgnoresReportsBeforeTheMerge(t *testing.T) {
 				t.Errorf("skipped %d report records, want %d", len(skips), tt.wantSkipped)
 			}
 			assertApplies(t, stub, tt.wantRules)
+			logText := logs.String()
+			for _, want := range []string{
+				fmt.Sprintf(`"ignored":%d`, tt.wantIgnored),
+				fmt.Sprintf(`"skipped":%d`, tt.wantSkipped),
+			} {
+				if !strings.Contains(logText, want) {
+					t.Errorf("cycle summary does not contain %q: %s", want, logText)
+				}
+			}
+			if n := strings.Count(logText, `"message":"ignored report"}`); n != tt.wantIgnored {
+				t.Errorf("logged %d ignored reports, want %d: %s", n, tt.wantIgnored, logText)
+			}
 		})
 	}
 }
@@ -879,7 +921,7 @@ func TestUpdateCycleEnforcesOnlyTheAllowlistedPenalties(t *testing.T) {
 			srv.serve(http.StatusOK, fixture(t, func(t *testing.T, doc map[string]any) {
 				setReports(t, doc, tt.reports)
 			}))
-			u, stub, logs := newTestUpdaterCfg(t, srv, policyEnforcing(tt.enforce...))
+			u, stub, logs := newTestUpdaterCfg(t, srv, policyEnforcing(t, tt.enforce...))
 
 			skips, err := u.Update(context.Background())
 			if err != nil {
@@ -906,7 +948,7 @@ func TestUpdateCycleAllowlistedLimitReqRateIsStillDeclined(t *testing.T) {
 			{target: "192.0.2.5/32", action: domain.PenaltyLimitReqRate, rate: json.Number("300")},
 		})
 	}))
-	u, stub, logs := newTestUpdaterCfg(t, srv, policyEnforcing(firewall.StanceDrop, firewall.StanceLimitReqRate))
+	u, stub, logs := newTestUpdaterCfg(t, srv, policyEnforcing(t, firewall.StanceDrop, firewall.StanceLimitReqRate))
 	stub.ApplyDeclined = []firewall.Decline{{
 		Rule:    1,
 		Feature: "limit-req-rate",
@@ -965,13 +1007,7 @@ func TestUpdateCycleExplicitAllFiveAllowlistMatchesTheDefault(t *testing.T) {
 	}
 
 	defaultRules, defaultHash, defaultLogs := run(t, defaultPolicy())
-	explicitRules, explicitHash, explicitLogs := run(t, policyEnforcing(
-		firewall.StanceDrop,
-		firewall.StanceReject,
-		firewall.StanceLimitPktRate,
-		firewall.StanceLimitBandwidth,
-		firewall.StanceLimitReqRate,
-	))
+	explicitRules, explicitHash, explicitLogs := run(t, policyEnforcing(t, allPenalties...))
 	if !equalRules(explicitRules, defaultRules) {
 		t.Errorf("explicit all-five rules = %v, want the default rules %v", explicitRules, defaultRules)
 	}
@@ -1124,15 +1160,7 @@ func TestUpdateCycleLogsAndCountsIgnoredReports(t *testing.T) {
 	t.Run("the ignored report line is debug-only and absent at info level", func(t *testing.T) {
 		srv := newDocServer(t)
 		srv.serve(http.StatusOK, doc)
-		fetcher, err := NewFetcher(srv.URL)
-		if err != nil {
-			t.Fatalf("NewFetcher: %v", err)
-		}
-		logs := &logCapture{}
-		u, err := New(fetcher, []firewall.Point{{Label: "current", Driver: &firewalltest.Stub{}}}, policyIgnoring(firewall.StanceReject, firewall.StanceLimitPktRate), DefaultInterval, zerolog.New(logs).Level(zerolog.InfoLevel))
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
+		u, _, logs := newTestUpdaterCfg(t, srv, policyIgnoring(firewall.StanceReject, firewall.StanceLimitPktRate), zerolog.InfoLevel)
 		if _, err := u.Update(context.Background()); err != nil {
 			t.Fatalf("Update: %v", err)
 		}

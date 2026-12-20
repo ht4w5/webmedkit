@@ -239,11 +239,11 @@ func (u *Updater) load(ctx context.Context) ([]firewall.BanRule, []domain.Skip, 
 			Str("reason", s.Reason).
 			Msg("skipped report")
 	}
-	for _, ig := range ignored {
+	for _, ignoredReport := range ignored {
 		u.log.Debug().
-			Str("rule", ig.Rule).
-			Str("target", ig.Target).
-			Str("penalty", string(ig.Penalty)).
+			Str("rule", ignoredReport.Rule).
+			Str("target", ignoredReport.Target).
+			Str("penalty", string(ignoredReport.Penalty)).
 			Msg("ignored report")
 	}
 	u.log.Info().

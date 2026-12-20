@@ -200,6 +200,11 @@ func TestFactoryValidations(t *testing.T) {
 			wantErr: `--nft-ignore-penalties: must be one of drop, reject, limit-pkt-rate, limit-bandwidth or limit-req-rate (got "")`,
 		},
 		{
+			name:    "a repeated empty ignore-penalties value is refused beside a non-empty one",
+			args:    []string{"--nft-ignore-penalties", "drop", "--nft-ignore-penalties", ""},
+			wantErr: `--nft-ignore-penalties: must be one of drop, reject, limit-pkt-rate, limit-bandwidth or limit-req-rate (got "")`,
+		},
+		{
 			name: "the enforce-penalties flag accepts comma lists and repeats",
 			args: []string{
 				"--nft-enforce-penalties", "drop,reject",
@@ -228,6 +233,11 @@ func TestFactoryValidations(t *testing.T) {
 		{
 			name:    "an explicitly empty enforce-penalties value is refused",
 			args:    []string{"--nft-enforce-penalties", ""},
+			wantErr: `--nft-enforce-penalties: must be one of drop, reject, limit-pkt-rate, limit-bandwidth or limit-req-rate (got "")`,
+		},
+		{
+			name:    "a repeated empty enforce-penalties value is refused beside a non-empty one",
+			args:    []string{"--nft-enforce-penalties", "drop", "--nft-enforce-penalties", ""},
 			wantErr: `--nft-enforce-penalties: must be one of drop, reject, limit-pkt-rate, limit-bandwidth or limit-req-rate (got "")`,
 		},
 		{

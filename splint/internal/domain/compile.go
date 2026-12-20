@@ -38,14 +38,14 @@ func Compile(doc Document, p Policy) ([]firewall.BanRule, []Skip, []Ignored) {
 	var skips []Skip
 	var ignored []Ignored
 	for _, r := range doc.Reports {
-		e, reason, isIgnored := compileReport(r, p)
-		switch {
-		case reason != "":
-			skips = append(skips, Skip{Rule: r.Rule, Target: r.Target, Reason: reason})
-		case isIgnored:
+		outcome := compileReport(r, p)
+		switch outcome.class {
+		case reportSkipped:
+			skips = append(skips, Skip{Rule: r.Rule, Target: r.Target, Reason: outcome.skipReason})
+		case reportIgnored:
 			ignored = append(ignored, Ignored{Rule: r.Rule, Target: r.Target, Penalty: r.Penalty.Action})
-		default:
-			entries = append(entries, e)
+		case reportCompiled:
+			entries = append(entries, outcome.entry)
 		}
 	}
 	return merge(entries), skips, ignored
@@ -61,32 +61,52 @@ type entry struct {
 	rate      *int64
 }
 
+// reportClass is how compileReport classified one record.
+type reportClass int
+
+const (
+	reportCompiled reportClass = iota
+	reportSkipped
+	reportIgnored
+)
+
+// reportOutcome is one record's classification: entry is meaningful for
+// reportCompiled, skipReason for reportSkipped.
+type reportOutcome struct {
+	class      reportClass
+	entry      entry
+	skipReason string
+}
+
 // compileReport classifies one record in order: validation first (a
 // malformed Penalty, rate or Target returns its skip reason), then the
-// Penalty filter (ignored=true), then exclusion subtraction (a fully
+// Penalty filter (ignored), then exclusion subtraction (a fully
 // excluded Target returns its skip reason).
-func compileReport(r Report, p Policy) (entry, string, bool) {
+func compileReport(r Report, p Policy) reportOutcome {
 	target, reason := parseReport(r)
 	if reason != "" {
-		return entry{}, reason, false
+		return reportOutcome{class: reportSkipped, skipReason: reason}
 	}
 	stance, reason := mapPenalty(*r.Penalty)
 	if reason != "" {
-		return entry{}, reason, false
+		return reportOutcome{class: reportSkipped, skipReason: reason}
 	}
 	if p.ignores(r.Penalty.Action) {
-		return entry{}, "", true
+		return reportOutcome{class: reportIgnored}
 	}
 	residuals := p.Subtract(target)
 	if len(residuals) == 0 {
-		return entry{}, fmt.Sprintf("target: fully excluded (got %q)", r.Target), false
+		return reportOutcome{class: reportSkipped, skipReason: fmt.Sprintf("target: fully excluded (got %q)", r.Target)}
 	}
-	return entry{
-		target:    target,
-		residuals: residuals,
-		stance:    stance,
-		rate:      r.Penalty.Rate,
-	}, "", false
+	return reportOutcome{
+		class: reportCompiled,
+		entry: entry{
+			target:    target,
+			residuals: residuals,
+			stance:    stance,
+			rate:      r.Penalty.Rate,
+		},
+	}
 }
 
 // merge resolves each residual prefix to the deepest covering reports
