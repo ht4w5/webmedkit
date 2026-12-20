@@ -216,6 +216,13 @@ to them. The bandage daemon produces reports and never enforces;
 them.
 _Avoid_: ban
 
+**Penalty filter**:
+The operator's selection of which Penalty types an enforcement run
+leaves out before merging Reports into Ban rules. A Report left out by
+it is ignored, a Report rejected as unusable is skipped, and a Ban rule
+its driver cannot apply is declined.
+_Avoid_: penalty policy, penalty blocklist
+
 **Enforcement scope**:
 The protected service's traffic surface a ban rule reaches beyond its
 Target: transport protocols, ports, and addresses - one scope per
