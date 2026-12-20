@@ -22,11 +22,12 @@ type Factory struct {
 	hook                      string
 	netns                     []string
 	ingressFlags, egressFlags scopeFlags
+	enforcePenalties          []string
 	ignorePenalties           []string
-	// ignorePenaltiesFlag records whether --nft-ignore-penalties was
-	// set, so an explicitly empty value is refused rather than read
-	// as unset.
-	ignorePenaltiesFlag *flag.Flag
+	// The penalty flag pointers record whether each flag was set, so
+	// an explicitly empty value is refused rather than read as unset.
+	enforcePenaltiesFlag *flag.Flag
+	ignorePenaltiesFlag  *flag.Flag
 
 	// The validated hook, enforcement scopes and Penalty filter Open
 	// and the compile policy build from.
@@ -72,6 +73,8 @@ func (f *Factory) BindFlags(fs *flag.FlagSet) {
 	fs.StringSliceVar(&f.egressFlags.addrs, "nft-egress-saddr", nil, "egress scope source address or prefix (comma list or repeatable; default: all)")
 	fs.StringSliceVar(&f.egressFlags.ports, "nft-egress-sport", nil, "egress scope source port 1-65535 (comma list or repeatable; default: all)")
 	fs.StringSliceVar(&f.egressFlags.protos, "nft-egress-l4proto", []string{"tcp", "udp"}, "egress scope transport protocol: tcp or udp (comma list or repeatable)")
+	fs.StringSliceVar(&f.enforcePenalties, "nft-enforce-penalties", nil, "penalty types enforced before merge: drop, reject, limit-pkt-rate, limit-bandwidth or limit-req-rate (comma list or repeatable; default: all)")
+	f.enforcePenaltiesFlag = fs.Lookup("nft-enforce-penalties")
 	fs.StringSliceVar(&f.ignorePenalties, "nft-ignore-penalties", nil, "penalty types ignored before merge: drop, reject, limit-pkt-rate, limit-bandwidth or limit-req-rate (comma list or repeatable; default: none)")
 	f.ignorePenaltiesFlag = fs.Lookup("nft-ignore-penalties")
 }
@@ -100,6 +103,16 @@ func (f *Factory) Validate() error {
 	ignored, err := parsePenalties("--nft-ignore-penalties", f.ignorePenalties, f.ignorePenaltiesFlag != nil && f.ignorePenaltiesFlag.Changed)
 	if err != nil {
 		return err
+	}
+	enforced, err := parsePenalties("--nft-enforce-penalties", f.enforcePenalties, f.enforcePenaltiesFlag != nil && f.enforcePenaltiesFlag.Changed)
+	if err != nil {
+		return err
+	}
+	if len(ignored) > 0 && len(enforced) > 0 {
+		return fmt.Errorf("--nft-enforce-penalties and --nft-ignore-penalties are mutually exclusive")
+	}
+	if len(enforced) > 0 {
+		ignored = complementPenalties(enforced)
 	}
 	f.hookValue, f.ingress, f.egress = hook, ingress, egress
 	f.ignoredPenalties = ignored
@@ -153,6 +166,23 @@ func parsePenalties(flagName string, values []string, explicitlySet bool) ([]fir
 
 func penaltyValueError(flagName, value string) error {
 	return fmt.Errorf("%s: must be one of drop, reject, limit-pkt-rate, limit-bandwidth or limit-req-rate (got %q)", flagName, value)
+}
+
+// complementPenalties turns an explicit enforcement allowlist into the
+// ignored set: every Penalty type the allowlist leaves out, in
+// canonical order. Naming all five leaves no ignored Penalty.
+func complementPenalties(allowed []firewall.Stance) []firewall.Stance {
+	in := make(map[firewall.Stance]bool, len(allowed))
+	for _, s := range allowed {
+		in[s] = true
+	}
+	var out []firewall.Stance
+	for _, s := range penaltyStances {
+		if !in[s] {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // parseScope resolves one direction's scope flags into its validated

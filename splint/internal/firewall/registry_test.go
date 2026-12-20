@@ -123,17 +123,21 @@ func TestRegistryRefusesFlagsOfUnselectedDrivers(t *testing.T) {
 }
 
 func TestRegistryRefusesAnUnselectedDriversPenaltyFilterFlag(t *testing.T) {
-	r, fs := bindStubs(t, []string{"--nft-ignore-penalties", "drop"},
-		&stubFactory{name: "alpha", flags: []string{"alpha-one"}},
-		&stubFactory{name: "beta", flags: []string{"nft-ignore-penalties"}},
-	)
-	_, err := r.Select("alpha", fs)
-	if err == nil {
-		t.Fatal("Select accepted an unselected driver's Penalty filter flag")
-	}
-	const want = "flag --nft-ignore-penalties belongs to the beta driver"
-	if !strings.Contains(err.Error(), want) {
-		t.Errorf("Select error %q does not contain %q", err, want)
+	for _, flag := range []string{"nft-ignore-penalties", "nft-enforce-penalties"} {
+		t.Run(flag, func(t *testing.T) {
+			r, fs := bindStubs(t, []string{"--" + flag, "drop"},
+				&stubFactory{name: "alpha", flags: []string{"alpha-one"}},
+				&stubFactory{name: "beta", flags: []string{flag}},
+			)
+			_, err := r.Select("alpha", fs)
+			if err == nil {
+				t.Fatal("Select accepted an unselected driver's Penalty filter flag")
+			}
+			want := "flag --" + flag + " belongs to the beta driver"
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("Select error %q does not contain %q", err, want)
+			}
+		})
 	}
 }
 

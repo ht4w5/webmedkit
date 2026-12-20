@@ -17,10 +17,10 @@ fetch, contract parsing, exclusions, the Penalty filter's compile-side
 application, the merge policy, the update lifecycle - speaks only ban
 rules. Everything about the enforcement surface belongs to the firewall
 driver: where to enforce (its targeting), what to police (its
-enforcement scopes), which Penalty types the run leaves out (its
-[Penalty filter](../GLOSSARY.md)), how each Penalty becomes real, and
-its own identity (the ruleset hash, the skip-if-unchanged decision and
-the rule counters). A driver applies
+enforcement scopes), which Penalty types the run enforces or leaves out
+(its [Penalty filter](../GLOSSARY.md)), how each Penalty becomes real,
+and its own identity (the ruleset hash, the skip-if-unchanged decision
+and the rule counters). A driver applies
 each Penalty exactly as stated or declines it loudly - never
 substitutes, weakens or tunes - and what it declines is logged and
 counted so lost enforcement is visible (the decision of record is
@@ -95,15 +95,16 @@ engine options:
   -v, --version                    print version and exit
 
 nftables driver options:
-      --nft-egress-l4proto strings     egress scope transport protocol: tcp or udp (comma list or repeatable) (default [tcp,udp])
-      --nft-egress-saddr strings       egress scope source address or prefix (comma list or repeatable; default: all)
-      --nft-egress-sport strings       egress scope source port 1-65535 (comma list or repeatable; default: all)
-      --nft-hook string                enforcement hook: input or prerouting (default "input")
-      --nft-ignore-penalties strings   penalty types ignored before merge: drop, reject, limit-pkt-rate, limit-bandwidth or limit-req-rate (comma list or repeatable; default: none)
-      --nft-ingress-daddr strings      ingress scope destination address or prefix (comma list or repeatable; default: all)
-      --nft-ingress-dport strings      ingress scope destination port 1-65535 (comma list or repeatable; default: all)
-      --nft-ingress-l4proto strings    ingress scope transport protocol: tcp or udp (comma list or repeatable) (default [tcp,udp])
-      --nft-netns stringArray          target network namespace nsfs path (repeatable; default: the current namespace)
+      --nft-egress-l4proto strings      egress scope transport protocol: tcp or udp (comma list or repeatable) (default [tcp,udp])
+      --nft-egress-saddr strings        egress scope source address or prefix (comma list or repeatable; default: all)
+      --nft-egress-sport strings        egress scope source port 1-65535 (comma list or repeatable; default: all)
+      --nft-enforce-penalties strings   penalty types enforced before merge: drop, reject, limit-pkt-rate, limit-bandwidth or limit-req-rate (comma list or repeatable; default: all)
+      --nft-hook string                 enforcement hook: input or prerouting (default "input")
+      --nft-ignore-penalties strings    penalty types ignored before merge: drop, reject, limit-pkt-rate, limit-bandwidth or limit-req-rate (comma list or repeatable; default: none)
+      --nft-ingress-daddr strings       ingress scope destination address or prefix (comma list or repeatable; default: all)
+      --nft-ingress-dport strings       ingress scope destination port 1-65535 (comma list or repeatable; default: all)
+      --nft-ingress-l4proto strings     ingress scope transport protocol: tcp or udp (comma list or repeatable) (default [tcp,udp])
+      --nft-netns stringArray           target network namespace nsfs path (repeatable; default: the current namespace)
 ```
 
 | flag | default | meaning |
@@ -335,47 +336,73 @@ family) in the host's - or a chosen container's - network namespace.
 | `--nft-egress-saddr` | (all addresses) | Egress scope: source address or prefix the egress direction matches - comma list or repeatable. A bare address counts as its host prefix. |
 | `--nft-egress-sport` | (all ports) | Egress scope: source port the egress direction matches - comma list or repeatable, values 1–65535. |
 | `--nft-egress-l4proto` | `tcp,udp` | Egress scope: transport protocol the egress direction matches - comma list or repeatable, strict `tcp` or `udp`. |
-| `--nft-ignore-penalties` | (none) | Penalty filter: Penalty types removed before the merge - comma list or repeatable, exact lowercase `drop`, `reject`, `limit-pkt-rate`, `limit-bandwidth`, `limit-req-rate`. Duplicates deduplicate silently; unknown, uppercase or empty values are refused at startup naming the flag and the offending value. |
+| `--nft-enforce-penalties` | (all five) | Penalty filter allowlist: Penalty types the run keeps as candidates before the merge - comma list or repeatable, exact lowercase `drop`, `reject`, `limit-pkt-rate`, `limit-bandwidth`, `limit-req-rate`. An explicit allowlist converts to its complement as the ignored set; naming all five is equivalent to omitting the flag. `limit-req-rate` is a valid candidate (surviving Ban rules are still declined by the driver). Mutually exclusive with `--nft-ignore-penalties`. Duplicates deduplicate silently; unknown, uppercase or empty values are refused at startup naming the flag and the offending value. |
+| `--nft-ignore-penalties` | (none) | Penalty filter denylist: Penalty types removed before the merge - comma list or repeatable, exact lowercase `drop`, `reject`, `limit-pkt-rate`, `limit-bandwidth`, `limit-req-rate`. Mutually exclusive with `--nft-enforce-penalties`. Duplicates deduplicate silently; unknown, uppercase or empty values are refused at startup naming the flag and the offending value. |
 
 #### Penalty filter: ignored Reports before the merge
 
 The **[Penalty filter](../GLOSSARY.md)** is the operator's selection of
-which Penalty types an enforcement run leaves out before merging
-Reports into Ban rules ([ADR 0033](adr/0033-penalty-filtering-before-compilation.md)).
-The nftables driver owns the filter flag; setting it while another
+which Penalty types an enforcement run keeps as candidates and which it
+leaves out before merging Reports into Ban rules
+([ADR 0033](adr/0033-penalty-filtering-before-compilation.md)). The
+nftables driver owns both filter flags; setting either while another
 firewall driver is selected is refused at startup like any other driver
-flag. `--nft-ignore-penalties` is its denylist: each value is one of
-the report contract's exact five Penalty names - `drop`, `reject`,
-`limit-pkt-rate`, `limit-bandwidth`, `limit-req-rate` - accepted as a
-comma list or repeated flags. Duplicates deduplicate silently; unknown,
-uppercase or empty values are refused at startup, naming the flag and
-the offending value:
+flag.
+
+The two flags are mutually exclusive:
+
+- `--nft-enforce-penalties` is the allowlist: the Penalty types the run
+  keeps as candidates. Omitting the flag means all five Penalty types
+  are candidates - the unchanged default. An explicit allowlist
+  converts to its complement as the ignored set, so naming all five is
+  equivalent to omitting the flag (the same effective rules and ruleset
+  hash).
+- `--nft-ignore-penalties` is the denylist: the Penalty types removed
+  from enforcement. Omitting the flag ignores none.
+
+Setting both flags non-empty is refused at startup, naming both flags:
 
 ```text
---nft-ignore-penalties: must be one of drop, reject, limit-pkt-rate, limit-bandwidth or limit-req-rate (got "throttle")
+--nft-enforce-penalties and --nft-ignore-penalties are mutually exclusive
+```
+
+Each value is one of the report contract's exact five Penalty names -
+`drop`, `reject`, `limit-pkt-rate`, `limit-bandwidth`, `limit-req-rate`
+- accepted as a comma list or repeated flags. Duplicates deduplicate
+silently; unknown, uppercase or empty values are refused at startup,
+naming the flag and the offending value:
+
+```text
+--nft-enforce-penalties: must be one of drop, reject, limit-pkt-rate, limit-bandwidth or limit-req-rate (got "throttle")
 ```
 
 The selected driver's factory exposes the normalized ignored set
 through the firewall seam and the command feeds it into the compile
-policy, so ignoring happens **before the merge**, not as a post-merge
+policy, so filtering happens **before the merge**, not as a post-merge
 skip inside the driver. Ignored Reports take no part in compilation:
 they cannot win a specificity tie over a surviving recommendation
-(ignoring `drop` at a tie with `reject` leaves the `reject`
+(leaving `drop` out at a tie with `reject` keeps the `reject`
 recommendation enforced), cannot suppress a dimensionally combined
 limit (the surviving limit dimensions still combine), and cannot carve
 an exception under a broader ban rule. Ignored Reports never reach the
 driver - they are absent from the compiled Ban rules JSON and the
 driver's plan, never appear as declines, and the filter configuration
 is not an extra ruleset-hash field: changing it changes the hash only
-when the effective rules change. Omitting the flag ignores no Penalty
-and leaves the run exactly as before.
+when the effective rules change. Omitting both flags leaves the run
+exactly as before.
+
+An explicit allowlist names candidate Penalty types reaching the
+compiler: `limit-req-rate` is a valid allowlist candidate (and naming
+all five includes it, just as the default does), so a surviving
+`limit-req-rate` Ban rule still reaches the nftables driver and is
+declined with the existing reason, warning and count. Removing
+`limit-req-rate` from the candidates - by ignoring it with
+`--nft-ignore-penalties` or by omitting it from
+`--nft-enforce-penalties` - removes those Reports before the driver,
+so no decline is logged for them.
 
 Ignoring all five Penalty types is valid and compiles to the same empty
-ruleset an empty report document already produces. Ignoring
-`limit-req-rate` removes matching Reports before they reach the driver,
-so no decline is logged for them; an unfiltered `limit-req-rate` Report
-still compiles and its matching Ban rule is still declined by the
-nftables driver.
+ruleset an empty report document already produces.
 
 The three outcome words stay distinct:
 
@@ -392,8 +419,8 @@ The three outcome words stay distinct:
 
 Validation precedes the filter, which precedes exclusion subtraction: a
 malformed Report stays skipped even when its Penalty is ignored, and a
-fully excluded Target whose Penalty is ignored counts as ignored rather
-than skipped.
+fully excluded Target whose Penalty is filtered out counts as ignored
+rather than skipped.
 
 #### Targeting: network namespaces and stable handles
 
@@ -642,11 +669,12 @@ split - `ingress@input` and `egress@output` in input mode,
 `ingress@prerouting` and `egress@forward` in prerouting mode.
 `limit-req-rate` is application-layer intent and is never faked at the
 packet layer: the driver declines it with a reason and the engine logs
-and counts every decline (ADR 0012 narrows ADR 0011). Ignoring
-`limit-req-rate` with `--nft-ignore-penalties` removes those Reports
-before the merge, so they never reach the driver and no decline is
-logged; unfiltered, every surviving request-rate Ban rule still
-declines.
+and counts every decline (ADR 0012 narrows ADR 0011). Filtering
+`limit-req-rate` out - with `--nft-ignore-penalties`, or by omitting it
+from `--nft-enforce-penalties` - removes those Reports before the
+merge, so they never reach the driver and no decline is logged; when it
+is a candidate (the default, or named in the allowlist), every
+surviving request-rate Ban rule still declines.
 
 Every limit is an aggregate over the Report's whole Target prefix, not
 each host inside it. Every limit Penalty installs one
