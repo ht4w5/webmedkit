@@ -8,31 +8,47 @@ import (
 	"github.com/HT4w5/webmedkit/splint/internal/firewall"
 )
 
-// Skip is a report record the compiler left out and why; every skip is
-// logged and counted by the update cycle.
+// Skip is a report record the compiler left out as unusable and why;
+// every skip is logged and counted by the update cycle.
 type Skip struct {
 	Rule   string
 	Target string
 	Reason string
 }
 
+// Ignored is a valid report record the Penalty filter removed before
+// the merge; every ignored record is logged at debug and counted by
+// the update cycle.
+type Ignored struct {
+	Rule    string
+	Target  string
+	Penalty PenaltyAction
+}
+
 // Compile maps a version-0 report document's live reports to ban rules
 // under policy p. The Penalty as stated reaches the firewall driver -
-// the compiler drops none - and records with an invalid Penalty or
-// Target or a fully excluded Target land in the returned skips; the
-// remaining records still compile.
-func Compile(doc Document, p Policy) ([]firewall.BanRule, []Skip) {
+// the compiler drops none except the Reports p's Penalty filter
+// ignores, which are removed before the merge so they take no part in
+// specificity, ties or combined limits. Records with an invalid
+// Penalty or Target land in the returned skips; fully excluded Targets
+// also land in skips; ignored Reports land in ignored; the remaining
+// records still compile.
+func Compile(doc Document, p Policy) ([]firewall.BanRule, []Skip, []Ignored) {
 	var entries []entry
 	var skips []Skip
+	var ignored []Ignored
 	for _, r := range doc.Reports {
-		e, reason := compileReport(r, p)
-		if reason != "" {
-			skips = append(skips, Skip{Rule: r.Rule, Target: r.Target, Reason: reason})
-			continue
+		outcome := compileReport(r, p)
+		switch outcome.class {
+		case reportSkipped:
+			skips = append(skips, Skip{Rule: r.Rule, Target: r.Target, Reason: outcome.skipReason})
+		case reportIgnored:
+			ignored = append(ignored, Ignored{Rule: r.Rule, Target: r.Target, Penalty: r.Penalty.Action})
+		case reportCompiled:
+			entries = append(entries, outcome.entry)
 		}
-		entries = append(entries, e)
 	}
-	return merge(entries), skips
+	return merge(entries), skips, ignored
 }
 
 // entry is one report record's merge contribution. The residuals
@@ -45,25 +61,52 @@ type entry struct {
 	rate      *int64
 }
 
-func compileReport(r Report, p Policy) (entry, string) {
+// reportClass is how compileReport classified one record.
+type reportClass int
+
+const (
+	reportCompiled reportClass = iota
+	reportSkipped
+	reportIgnored
+)
+
+// reportOutcome is one record's classification: entry is meaningful for
+// reportCompiled, skipReason for reportSkipped.
+type reportOutcome struct {
+	class      reportClass
+	entry      entry
+	skipReason string
+}
+
+// compileReport classifies one record in order: validation first (a
+// malformed Penalty, rate or Target returns its skip reason), then the
+// Penalty filter (ignored), then exclusion subtraction (a fully
+// excluded Target returns its skip reason).
+func compileReport(r Report, p Policy) reportOutcome {
 	target, reason := parseReport(r)
 	if reason != "" {
-		return entry{}, reason
+		return reportOutcome{class: reportSkipped, skipReason: reason}
 	}
 	stance, reason := mapPenalty(*r.Penalty)
 	if reason != "" {
-		return entry{}, reason
+		return reportOutcome{class: reportSkipped, skipReason: reason}
+	}
+	if p.ignores(r.Penalty.Action) {
+		return reportOutcome{class: reportIgnored}
 	}
 	residuals := p.Subtract(target)
 	if len(residuals) == 0 {
-		return entry{}, fmt.Sprintf("target: fully excluded (got %q)", r.Target)
+		return reportOutcome{class: reportSkipped, skipReason: fmt.Sprintf("target: fully excluded (got %q)", r.Target)}
 	}
-	return entry{
-		target:    target,
-		residuals: residuals,
-		stance:    stance,
-		rate:      r.Penalty.Rate,
-	}, ""
+	return reportOutcome{
+		class: reportCompiled,
+		entry: entry{
+			target:    target,
+			residuals: residuals,
+			stance:    stance,
+			rate:      r.Penalty.Rate,
+		},
+	}
 }
 
 // merge resolves each residual prefix to the deepest covering reports

@@ -20,10 +20,12 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"github.com/spf13/pflag"
 
 	"github.com/HT4w5/webmedkit/splint/internal/domain"
 	"github.com/HT4w5/webmedkit/splint/internal/firewall"
 	"github.com/HT4w5/webmedkit/splint/internal/firewall/firewalltest"
+	"github.com/HT4w5/webmedkit/splint/internal/firewall/nft"
 )
 
 // Primary seam: the update cycle driven against a fake report endpoint
@@ -241,7 +243,9 @@ func newTestUpdater(t *testing.T, srv *docServer) (*Updater, *firewalltest.Stub,
 	return newTestUpdaterCfg(t, srv, defaultPolicy())
 }
 
-func newTestUpdaterCfg(t *testing.T, srv *docServer, p domain.Policy) (*Updater, *firewalltest.Stub, *logCapture) {
+// newTestUpdaterCfg builds the update-cycle fixture; the optional log
+// level narrows the captured logger (default: trace, so debug lines land).
+func newTestUpdaterCfg(t *testing.T, srv *docServer, p domain.Policy, level ...zerolog.Level) (*Updater, *firewalltest.Stub, *logCapture) {
 	t.Helper()
 	fetcher, err := NewFetcher(srv.URL)
 	if err != nil {
@@ -249,7 +253,11 @@ func newTestUpdaterCfg(t *testing.T, srv *docServer, p domain.Policy) (*Updater,
 	}
 	stub := &firewalltest.Stub{}
 	logs := &logCapture{}
-	u, err := New(fetcher, []firewall.Point{{Label: "current", Driver: stub}}, p, DefaultInterval, zerolog.New(logs))
+	logLevel := zerolog.TraceLevel
+	if len(level) > 0 {
+		logLevel = level[0]
+	}
+	u, err := New(fetcher, []firewall.Point{{Label: "current", Driver: stub}}, p, DefaultInterval, zerolog.New(logs).Level(logLevel))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -257,9 +265,55 @@ func newTestUpdaterCfg(t *testing.T, srv *docServer, p domain.Policy) (*Updater,
 }
 
 // defaultPolicy is the shipped default: the safety exclusions with the
-// RFC1918 and ULA tier on (the --exclude-private default).
+// RFC1918 and ULA tier on (the --exclude-private default), no Penalty
+// filter.
 func defaultPolicy() domain.Policy {
-	return domain.NewPolicy(nil, true)
+	return domain.NewPolicy(nil, true, nil)
+}
+
+// policyIgnoring is the default policy with the nftables driver's
+// Penalty filter ignoring the given Penalty types before the merge.
+func policyIgnoring(stances ...firewall.Stance) domain.Policy {
+	return domain.NewPolicy(nil, true, stances)
+}
+
+// allPenalties is the closed Penalty vocabulary in canonical order.
+var allPenalties = []firewall.Stance{
+	firewall.StanceDrop,
+	firewall.StanceReject,
+	firewall.StanceLimitPktRate,
+	firewall.StanceLimitBandwidth,
+	firewall.StanceLimitReqRate,
+}
+
+// ignoredPenaltiesFromNftFlags resolves the nftables factory's Penalty
+// filter flags through the real seam, returning the normalized ignored
+// set the command feeds the compile policy.
+func ignoredPenaltiesFromNftFlags(t *testing.T, args ...string) []firewall.Stance {
+	t.Helper()
+	f := nft.NewFactory()
+	fs := pflag.NewFlagSet("splint", pflag.ContinueOnError)
+	f.BindFlags(fs)
+	if err := fs.Parse(args); err != nil {
+		t.Fatalf("parse %v: %v", args, err)
+	}
+	if err := f.Validate(); err != nil {
+		t.Fatalf("Validate %v: %v", args, err)
+	}
+	return f.IgnoredPenalties()
+}
+
+// policyEnforcing is the default policy with the nftables driver's
+// enforcement allowlist parsed and converted to its ignored set by the
+// real factory flag seam.
+func policyEnforcing(t *testing.T, candidates ...firewall.Stance) domain.Policy {
+	t.Helper()
+	names := make([]string, len(candidates))
+	for i, s := range candidates {
+		names[i] = string(s)
+	}
+	ignored := ignoredPenaltiesFromNftFlags(t, "--nft-enforce-penalties", strings.Join(names, ","))
+	return domain.NewPolicy(nil, true, ignored)
 }
 
 // assertApplies asserts the ruleset of exactly one apply call; nil
@@ -639,6 +693,378 @@ func TestUpdateCyclePenaltyMapping(t *testing.T) {
 	}
 }
 
+// Ignored Reports are removed before the merge: they never become
+// merge entries, so surviving recommendations resolve as if they were
+// absent, and validation precedes the filter which precedes exclusion.
+func TestUpdateCycleIgnoresReportsBeforeTheMerge(t *testing.T) {
+	tests := []struct {
+		name        string
+		ignore      []firewall.Stance
+		reports     []reportSpec
+		wantRules   []firewall.BanRule
+		wantIgnored int
+		wantSkipped int
+	}{
+		{
+			name:   "an ignored valid penalty compiles to no ban rule",
+			ignore: []firewall.Stance{firewall.StanceLimitBandwidth},
+			reports: []reportSpec{
+				{target: "203.0.113.7/32", action: domain.PenaltyLimitBandwidth, rate: json.Number("1000000")},
+			},
+			wantRules:   []firewall.BanRule{},
+			wantIgnored: 1,
+		},
+		{
+			name:   "an ignored limit-req-rate never reaches the driver to be declined",
+			ignore: []firewall.Stance{firewall.StanceLimitReqRate},
+			reports: []reportSpec{
+				{target: "203.0.113.7/32", action: domain.PenaltyLimitReqRate, rate: json.Number("300")},
+			},
+			wantRules:   []firewall.BanRule{},
+			wantIgnored: 1,
+		},
+		{
+			name:   "ignoring all five penalty types compiles to an empty ruleset",
+			ignore: allPenalties,
+			reports: []reportSpec{
+				{target: "203.0.113.7/32", action: domain.PenaltyDrop},
+				{target: "198.51.100.7/32", action: domain.PenaltyReject},
+				{target: "192.0.2.7/32", action: domain.PenaltyLimitPktRate, rate: json.Number("100")},
+				{target: "203.0.113.8/32", action: domain.PenaltyLimitBandwidth, rate: json.Number("5000")},
+				{target: "198.51.100.8/32", action: domain.PenaltyLimitReqRate, rate: json.Number("30")},
+			},
+			wantRules:   []firewall.BanRule{},
+			wantIgnored: 5,
+		},
+		{
+			name:   "ignoring a strictly stronger tie leaves the surviving recommendation",
+			ignore: []firewall.Stance{firewall.StanceDrop},
+			reports: []reportSpec{
+				{target: "203.0.113.7/32", action: domain.PenaltyDrop},
+				{target: "203.0.113.7/32", action: domain.PenaltyReject},
+			},
+			wantRules:   []firewall.BanRule{banRule(firewall.StanceReject, nil, "203.0.113.7/32")},
+			wantIgnored: 1,
+		},
+		{
+			name:   "ignoring a weaker tie leaves the stronger recommendation",
+			ignore: []firewall.Stance{firewall.StanceReject},
+			reports: []reportSpec{
+				{target: "203.0.113.7/32", action: domain.PenaltyDrop},
+				{target: "203.0.113.7/32", action: domain.PenaltyReject},
+			},
+			wantRules:   []firewall.BanRule{dropRule("203.0.113.7/32")},
+			wantIgnored: 1,
+		},
+		{
+			name:   "an ignored limit dimension does not suppress the surviving combined limits",
+			ignore: []firewall.Stance{firewall.StanceLimitReqRate},
+			reports: []reportSpec{
+				{target: "203.0.113.7/32", action: domain.PenaltyLimitPktRate, rate: json.Number("100")},
+				{target: "203.0.113.7/32", action: domain.PenaltyLimitBandwidth, rate: json.Number("5000")},
+				{target: "203.0.113.7/32", action: domain.PenaltyLimitReqRate, rate: json.Number("30")},
+			},
+			wantRules: []firewall.BanRule{
+				banRule(firewall.StanceLimitPktRate, ratePtr(100), "203.0.113.7/32"),
+				banRule(firewall.StanceLimitBandwidth, ratePtr(5000), "203.0.113.7/32"),
+			},
+			wantIgnored: 1,
+		},
+		{
+			name:   "an ignored narrower report carves no exception under a broader Ban rule",
+			ignore: []firewall.Stance{firewall.StanceLimitPktRate},
+			reports: []reportSpec{
+				{target: "203.0.0.0/16", action: domain.PenaltyDrop},
+				{target: "203.0.113.7/32", action: domain.PenaltyLimitPktRate, rate: json.Number("10")},
+			},
+			wantRules:   []firewall.BanRule{dropRule("203.0.0.0/16")},
+			wantIgnored: 1,
+		},
+		{
+			name:   "ignoring a broader report leaves the narrower recommendation",
+			ignore: []firewall.Stance{firewall.StanceDrop},
+			reports: []reportSpec{
+				{target: "203.0.0.0/16", action: domain.PenaltyDrop},
+				{target: "203.0.113.7/32", action: domain.PenaltyReject},
+			},
+			wantRules:   []firewall.BanRule{banRule(firewall.StanceReject, nil, "203.0.113.7/32")},
+			wantIgnored: 1,
+		},
+		{
+			name:   "a malformed report stays skipped even when its penalty is ignored",
+			ignore: []firewall.Stance{firewall.StanceLimitPktRate},
+			reports: []reportSpec{
+				{target: "203.0.113.7/32", action: domain.PenaltyLimitPktRate, rate: nil},
+			},
+			wantRules:   []firewall.BanRule{},
+			wantIgnored: 0,
+			wantSkipped: 1,
+		},
+		{
+			name:   "an unparseable target stays skipped even when its penalty is ignored",
+			ignore: []firewall.Stance{firewall.StanceLimitPktRate},
+			reports: []reportSpec{
+				{target: "not-a-prefix", action: domain.PenaltyLimitPktRate, rate: json.Number("100")},
+			},
+			wantRules:   []firewall.BanRule{},
+			wantIgnored: 0,
+			wantSkipped: 1,
+		},
+		{
+			name:   "a fully excluded target whose penalty is ignored counts as ignored, not skipped",
+			ignore: []firewall.Stance{firewall.StanceDrop},
+			reports: []reportSpec{
+				{target: "10.0.0.5/32", action: domain.PenaltyDrop},
+			},
+			wantRules:   []firewall.BanRule{},
+			wantIgnored: 1,
+		},
+		{
+			name:   "a fully excluded target whose penalty is not ignored stays skipped",
+			ignore: []firewall.Stance{firewall.StanceReject},
+			reports: []reportSpec{
+				{target: "10.0.0.5/32", action: domain.PenaltyDrop},
+			},
+			wantRules:   []firewall.BanRule{},
+			wantIgnored: 0,
+			wantSkipped: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newDocServer(t)
+			srv.serve(http.StatusOK, fixture(t, func(t *testing.T, doc map[string]any) {
+				setReports(t, doc, tt.reports)
+			}))
+			u, stub, logs := newTestUpdaterCfg(t, srv, policyIgnoring(tt.ignore...))
+
+			skips, err := u.Update(context.Background())
+			if err != nil {
+				t.Fatalf("Update: %v", err)
+			}
+			if len(skips) != tt.wantSkipped {
+				t.Errorf("skipped %d report records, want %d", len(skips), tt.wantSkipped)
+			}
+			assertApplies(t, stub, tt.wantRules)
+			logText := logs.String()
+			for _, want := range []string{
+				fmt.Sprintf(`"ignored":%d`, tt.wantIgnored),
+				fmt.Sprintf(`"skipped":%d`, tt.wantSkipped),
+			} {
+				if !strings.Contains(logText, want) {
+					t.Errorf("cycle summary does not contain %q: %s", want, logText)
+				}
+			}
+			if n := strings.Count(logText, `"message":"ignored report"}`); n != tt.wantIgnored {
+				t.Errorf("logged %d ignored reports, want %d: %s", n, tt.wantIgnored, logText)
+			}
+		})
+	}
+}
+
+// The enforcement allowlist selects which Penalty types are candidates;
+// the factory converts it to the complement as the ignored set. The
+// surviving recommendations resolve through the same pre-merge filter
+// semantics as the denylist.
+func TestUpdateCycleEnforcesOnlyTheAllowlistedPenalties(t *testing.T) {
+	tests := []struct {
+		name        string
+		enforce     []firewall.Stance
+		reports     []reportSpec
+		wantRules   []firewall.BanRule
+		wantIgnored int
+	}{
+		{
+			name:    "only allowlisted penalties compile",
+			enforce: []firewall.Stance{firewall.StanceDrop, firewall.StanceReject},
+			reports: []reportSpec{
+				{target: "203.0.113.7/32", action: domain.PenaltyDrop},
+				{target: "198.51.100.7/32", action: domain.PenaltyReject},
+				{target: "192.0.2.7/32", action: domain.PenaltyLimitPktRate, rate: json.Number("100")},
+				{target: "203.0.113.8/32", action: domain.PenaltyLimitBandwidth, rate: json.Number("5000")},
+				{target: "198.51.100.8/32", action: domain.PenaltyLimitReqRate, rate: json.Number("30")},
+			},
+			wantRules: []firewall.BanRule{
+				dropRule("203.0.113.7/32"),
+				banRule(firewall.StanceReject, nil, "198.51.100.7/32"),
+			},
+			wantIgnored: 3,
+		},
+		{
+			name:    "an ignored stricter tie falls back to the allowed recommendation",
+			enforce: []firewall.Stance{firewall.StanceReject},
+			reports: []reportSpec{
+				{target: "203.0.113.7/32", action: domain.PenaltyDrop},
+				{target: "203.0.113.7/32", action: domain.PenaltyReject},
+			},
+			wantRules:   []firewall.BanRule{banRule(firewall.StanceReject, nil, "203.0.113.7/32")},
+			wantIgnored: 1,
+		},
+		{
+			name:    "combined limit dimensions survive when another dimension is not allowlisted",
+			enforce: []firewall.Stance{firewall.StanceLimitPktRate, firewall.StanceLimitBandwidth},
+			reports: []reportSpec{
+				{target: "203.0.113.7/32", action: domain.PenaltyLimitPktRate, rate: json.Number("100")},
+				{target: "203.0.113.7/32", action: domain.PenaltyLimitBandwidth, rate: json.Number("5000")},
+				{target: "203.0.113.7/32", action: domain.PenaltyLimitReqRate, rate: json.Number("30")},
+			},
+			wantRules: []firewall.BanRule{
+				banRule(firewall.StanceLimitPktRate, ratePtr(100), "203.0.113.7/32"),
+				banRule(firewall.StanceLimitBandwidth, ratePtr(5000), "203.0.113.7/32"),
+			},
+			wantIgnored: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newDocServer(t)
+			srv.serve(http.StatusOK, fixture(t, func(t *testing.T, doc map[string]any) {
+				setReports(t, doc, tt.reports)
+			}))
+			u, stub, logs := newTestUpdaterCfg(t, srv, policyEnforcing(t, tt.enforce...))
+
+			skips, err := u.Update(context.Background())
+			if err != nil {
+				t.Fatalf("Update: %v", err)
+			}
+			if len(skips) != 0 {
+				t.Errorf("skipped %d report records, want 0", len(skips))
+			}
+			assertApplies(t, stub, tt.wantRules)
+			wantCount := fmt.Sprintf(`"ignored":%d`, tt.wantIgnored)
+			if !strings.Contains(logs.String(), wantCount) {
+				t.Errorf("cycle summary does not contain %q: %s", wantCount, logs.String())
+			}
+		})
+	}
+}
+
+func TestUpdateCycleAllowlistedLimitReqRateIsStillDeclined(t *testing.T) {
+	srv := newDocServer(t)
+	srv.serve(http.StatusOK, fixture(t, func(t *testing.T, doc map[string]any) {
+		setReports(t, doc, []reportSpec{
+			{target: "203.0.113.7/32", action: domain.PenaltyDrop},
+			{target: "198.51.100.7/32", action: domain.PenaltyReject},
+			{target: "192.0.2.5/32", action: domain.PenaltyLimitReqRate, rate: json.Number("300")},
+		})
+	}))
+	u, stub, logs := newTestUpdaterCfg(t, srv, policyEnforcing(t, firewall.StanceDrop, firewall.StanceLimitReqRate))
+	stub.ApplyDeclined = []firewall.Decline{{
+		Rule:    1,
+		Feature: "limit-req-rate",
+		Reason:  "application-layer intent; never faked at the packet layer",
+	}}
+
+	if _, err := u.Update(context.Background()); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	assertApplies(t, stub, []firewall.BanRule{
+		dropRule("203.0.113.7/32"),
+		banRule(firewall.StanceLimitReqRate, ratePtr(300), "192.0.2.5/32"),
+	})
+	logText := logs.String()
+	if n := strings.Count(logText, "declined ban rule feature"); n != 1 {
+		t.Errorf("logged %d declines, want 1: %s", n, logText)
+	}
+	for _, want := range []string{
+		`"rule":1`, `"feature":"limit-req-rate"`,
+		`"reason":"application-layer intent; never faked at the packet layer"`,
+		`"declined":1`, `"ignored":1`,
+	} {
+		if !strings.Contains(logText, want) {
+			t.Errorf("logs do not contain %q: %s", want, logText)
+		}
+	}
+}
+
+func TestUpdateCycleExplicitAllFiveAllowlistMatchesTheDefault(t *testing.T) {
+	doc := fixture(t, func(t *testing.T, doc map[string]any) {
+		setReports(t, doc, []reportSpec{
+			{target: "203.0.113.7/32", action: domain.PenaltyDrop},
+			{target: "198.51.100.7/32", action: domain.PenaltyReject},
+			{target: "192.0.2.7/32", action: domain.PenaltyLimitPktRate, rate: json.Number("100")},
+			{target: "203.0.113.8/32", action: domain.PenaltyLimitBandwidth, rate: json.Number("5000")},
+			{target: "198.51.100.8/32", action: domain.PenaltyLimitReqRate, rate: json.Number("30")},
+		})
+	})
+	run := func(t *testing.T, p domain.Policy) ([]firewall.BanRule, string, string) {
+		t.Helper()
+		srv := newDocServer(t)
+		srv.serve(http.StatusOK, doc)
+		u, stub, logs := newTestUpdaterCfg(t, srv, p)
+		if _, err := u.Update(context.Background()); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		calls := stub.ApplyCalls()
+		if len(calls) != 1 {
+			t.Fatalf("installed %d rulesets, want 1", len(calls))
+		}
+		hashes := loggedHashes(logs.String())
+		if len(hashes) != 1 {
+			t.Fatalf("logged %d ruleset hashes, want 1: %s", len(hashes), logs.String())
+		}
+		return calls[0], hashes[0], logs.String()
+	}
+
+	defaultRules, defaultHash, defaultLogs := run(t, defaultPolicy())
+	explicitRules, explicitHash, explicitLogs := run(t, policyEnforcing(t, allPenalties...))
+	if !equalRules(explicitRules, defaultRules) {
+		t.Errorf("explicit all-five rules = %v, want the default rules %v", explicitRules, defaultRules)
+	}
+	if explicitHash != defaultHash {
+		t.Errorf("explicit all-five hash = %q, want the default hash %q", explicitHash, defaultHash)
+	}
+	for name, logText := range map[string]string{"default": defaultLogs, "explicit all-five": explicitLogs} {
+		if !strings.Contains(logText, `"ignored":0`) {
+			t.Errorf("%s cycle does not report zero ignored: %s", name, logText)
+		}
+		if strings.Contains(logText, "ignored report") {
+			t.Errorf("%s cycle logged an ignored report: %s", name, logText)
+		}
+	}
+}
+
+func TestUpdateCyclePenaltyFilterLeavesRulesetIdentityToTheEffectiveRules(t *testing.T) {
+	run := func(t *testing.T, body string, p domain.Policy, wantRules []firewall.BanRule) string {
+		t.Helper()
+		srv := newDocServer(t)
+		srv.serve(http.StatusOK, body)
+		u, stub, logs := newTestUpdaterCfg(t, srv, p)
+		if _, err := u.Update(context.Background()); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		assertApplies(t, stub, wantRules)
+		hashes := loggedHashes(logs.String())
+		if len(hashes) != 1 {
+			t.Fatalf("logged %d ruleset hashes, want 1: %s", len(hashes), logs.String())
+		}
+		return hashes[0]
+	}
+	canonical := canonicalDoc(t)
+	canonicalRule := []firewall.BanRule{
+		banRule(firewall.StanceLimitBandwidth, ratePtr(1000000), "203.0.113.7/32"),
+	}
+
+	t.Run("an ignored penalty absent from the document keeps the same ruleset and hash", func(t *testing.T) {
+		before := run(t, canonical, defaultPolicy(), canonicalRule)
+		after := run(t, canonical, policyIgnoring(firewall.StanceDrop), canonicalRule)
+		if after != before {
+			t.Errorf("ignoring an absent penalty changed the hash from %q to %q", before, after)
+		}
+	})
+
+	t.Run("a filter that removes an effective rule changes the hash", func(t *testing.T) {
+		dropDoc := fixture(t, func(t *testing.T, doc map[string]any) {
+			setReports(t, doc, []reportSpec{{target: "203.0.113.7/32", action: domain.PenaltyDrop}})
+		})
+		before := run(t, dropDoc, defaultPolicy(), []firewall.BanRule{dropRule("203.0.113.7/32")})
+		after := run(t, dropDoc, policyIgnoring(firewall.StanceDrop), []firewall.BanRule{})
+		if after == before {
+			t.Errorf("a filter removing the only effective rule kept the hash %q", before)
+		}
+	})
+}
+
 func TestUpdateCycleLogsAndCountsSkippedReports(t *testing.T) {
 	srv := newDocServer(t)
 	srv.serve(http.StatusOK, fixture(t, func(t *testing.T, doc map[string]any) {
@@ -673,6 +1099,144 @@ func TestUpdateCycleLogsAndCountsSkippedReports(t *testing.T) {
 	}
 	if !strings.Contains(logText, `"skipped":2`) {
 		t.Errorf("cycle summary does not count the skips: %s", logText)
+	}
+}
+
+func TestUpdateCycleLogsAndCountsIgnoredReports(t *testing.T) {
+	doc := fixture(t, func(t *testing.T, doc map[string]any) {
+		setReports(t, doc, []reportSpec{
+			{target: "203.0.113.7/32", action: domain.PenaltyDrop},
+			{target: "198.51.100.9/32", action: domain.PenaltyReject},
+			{target: "192.0.2.5/32", action: domain.PenaltyLimitPktRate, rate: json.Number("250")},
+		})
+		report(t, doc, 1)["rule"] = "rule-reject"
+		report(t, doc, 2)["rule"] = "rule-pkt"
+	})
+
+	t.Run("each ignored report logs once at debug with rule, target and penalty", func(t *testing.T) {
+		srv := newDocServer(t)
+		srv.serve(http.StatusOK, doc)
+		u, stub, logs := newTestUpdaterCfg(t, srv, policyIgnoring(firewall.StanceReject, firewall.StanceLimitPktRate))
+
+		if _, err := u.Update(context.Background()); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		assertApplies(t, stub, []firewall.BanRule{dropRule("203.0.113.7/32")})
+
+		logText := logs.String()
+		var ignoredLines []string
+		for _, line := range strings.Split(logText, "\n") {
+			if strings.Contains(line, `"message":"ignored report"`) {
+				ignoredLines = append(ignoredLines, line)
+			}
+		}
+		if len(ignoredLines) != 2 {
+			t.Fatalf("logged %d ignored reports, want 2: %s", len(ignoredLines), logText)
+		}
+		wantFields := [][]string{
+			{`"rule":"rule-reject"`, `"target":"198.51.100.9/32"`, `"penalty":"reject"`},
+			{`"rule":"rule-pkt"`, `"target":"192.0.2.5/32"`, `"penalty":"limit-pkt-rate"`},
+		}
+		for i, line := range ignoredLines {
+			if !strings.Contains(line, `"level":"debug"`) {
+				t.Errorf("ignored report line %d is not at debug level: %s", i, line)
+			}
+			for _, want := range wantFields[i] {
+				if !strings.Contains(line, want) {
+					t.Errorf("ignored report line %d does not carry %q: %s", i, want, line)
+				}
+			}
+		}
+		for _, want := range []string{`"reports":3`, `"rules":1`, `"ignored":2`, `"skipped":0`} {
+			if !strings.Contains(logText, want) {
+				t.Errorf("cycle summary does not contain %q: %s", want, logText)
+			}
+		}
+		if strings.Contains(logText, "skipped report") {
+			t.Errorf("an ignored report was logged as skipped: %s", logText)
+		}
+	})
+
+	t.Run("the ignored report line is debug-only and absent at info level", func(t *testing.T) {
+		srv := newDocServer(t)
+		srv.serve(http.StatusOK, doc)
+		u, _, logs := newTestUpdaterCfg(t, srv, policyIgnoring(firewall.StanceReject, firewall.StanceLimitPktRate), zerolog.InfoLevel)
+		if _, err := u.Update(context.Background()); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		if strings.Contains(logs.String(), "ignored report") {
+			t.Errorf("ignored report logged above debug level: %s", logs.String())
+		}
+		if !strings.Contains(logs.String(), `"ignored":2`) {
+			t.Errorf("info-level cycle summary does not count the ignored reports: %s", logs.String())
+		}
+	})
+
+	t.Run("the cycle summary always counts ignored, zero included", func(t *testing.T) {
+		srv := newDocServer(t)
+		srv.serve(http.StatusOK, canonicalDoc(t))
+		u, _, logs := newTestUpdater(t, srv)
+		if _, err := u.Update(context.Background()); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		logText := logs.String()
+		if !strings.Contains(logText, `"ignored":0`) {
+			t.Errorf("cycle summary omits the zero ignored count: %s", logText)
+		}
+		if strings.Contains(logText, "ignored report") {
+			t.Errorf("logged an ignored report that did not exist: %s", logText)
+		}
+	})
+}
+
+func TestUpdateCycleDistinguishesIgnoredSkippedAndDeclined(t *testing.T) {
+	srv := newDocServer(t)
+	srv.serve(http.StatusOK, fixture(t, func(t *testing.T, doc map[string]any) {
+		setReports(t, doc, []reportSpec{
+			{target: "203.0.113.7/32", action: domain.PenaltyDrop},
+			{target: "not-a-prefix", action: domain.PenaltyLimitBandwidth, rate: json.Number("1000")},
+			{target: "192.0.2.5/32", action: domain.PenaltyLimitReqRate, rate: json.Number("300")},
+		})
+		report(t, doc, 0)["rule"] = "ignored-rule"
+		report(t, doc, 1)["rule"] = "skipped-rule"
+		report(t, doc, 2)["rule"] = "declined-rule"
+	}))
+	u, stub, logs := newTestUpdaterCfg(t, srv, policyIgnoring(firewall.StanceDrop))
+	stub.ApplyDeclined = []firewall.Decline{{
+		Rule:    0,
+		Feature: "limit-req-rate",
+		Reason:  "application-layer intent; never faked at the packet layer",
+	}}
+
+	skips, err := u.Update(context.Background())
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if len(skips) != 1 || skips[0].Rule != "skipped-rule" {
+		t.Errorf("skips = %+v, want the one malformed report", skips)
+	}
+	assertApplies(t, stub, []firewall.BanRule{
+		banRule(firewall.StanceLimitReqRate, ratePtr(300), "192.0.2.5/32"),
+	})
+	logText := logs.String()
+	if n := strings.Count(logText, `"message":"ignored report"}`); n != 1 {
+		t.Errorf("logged %d ignored reports, want 1: %s", n, logText)
+	}
+	if n := strings.Count(logText, `"message":"skipped report"}`); n != 1 {
+		t.Errorf("logged %d skipped reports, want 1: %s", n, logText)
+	}
+	if n := strings.Count(logText, "declined ban rule feature"); n != 1 {
+		t.Errorf("logged %d declines, want 1: %s", n, logText)
+	}
+	for _, want := range []string{
+		`"rule":"ignored-rule"`, `"penalty":"drop"`,
+		`"rule":"skipped-rule"`, `"target":"not-a-prefix"`,
+		`"rule":0`, `"feature":"limit-req-rate"`,
+		`"reports":3`, `"rules":1`, `"ignored":1`, `"skipped":1`, `"declined":1`,
+	} {
+		if !strings.Contains(logText, want) {
+			t.Errorf("logs do not contain %q: %s", want, logText)
+		}
 	}
 }
 
@@ -1197,14 +1761,14 @@ func TestUpdateCycleSafetyExclusions(t *testing.T) {
 		target string
 		wantOK bool // true: the Target compiles to a ban rule
 	}{
-		{"a loopback Target is excluded and cannot be re-included", domain.NewPolicy(nil, false), "127.0.0.1/32", false},
-		{"the IPv6 loopback Target is excluded and cannot be re-included", domain.NewPolicy(nil, false), "::1/128", false},
-		{"a link-local Target is excluded and cannot be re-included", domain.NewPolicy(nil, false), "169.254.5.6/32", false},
-		{"the IPv6 link-local Target is excluded and cannot be re-included", domain.NewPolicy(nil, false), "fe80::1/128", false},
-		{"a public Target compiles under the safety exclusions", domain.NewPolicy(nil, true), "203.0.113.7/32", true},
-		{"an RFC1918 Target is excluded by default", domain.NewPolicy(nil, true), "10.1.2.3/32", false},
-		{"a ULA Target is excluded by default", domain.NewPolicy(nil, true), "fd00::1/128", false},
-		{"a private Target compiles when the default exclusions are opted out", domain.NewPolicy(nil, false), "10.1.2.3/32", true},
+		{"a loopback Target is excluded and cannot be re-included", domain.NewPolicy(nil, false, nil), "127.0.0.1/32", false},
+		{"the IPv6 loopback Target is excluded and cannot be re-included", domain.NewPolicy(nil, false, nil), "::1/128", false},
+		{"a link-local Target is excluded and cannot be re-included", domain.NewPolicy(nil, false, nil), "169.254.5.6/32", false},
+		{"the IPv6 link-local Target is excluded and cannot be re-included", domain.NewPolicy(nil, false, nil), "fe80::1/128", false},
+		{"a public Target compiles under the safety exclusions", domain.NewPolicy(nil, true, nil), "203.0.113.7/32", true},
+		{"an RFC1918 Target is excluded by default", domain.NewPolicy(nil, true, nil), "10.1.2.3/32", false},
+		{"a ULA Target is excluded by default", domain.NewPolicy(nil, true, nil), "fd00::1/128", false},
+		{"a private Target compiles when the default exclusions are opted out", domain.NewPolicy(nil, false, nil), "10.1.2.3/32", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1773,13 +2337,71 @@ stance=limit-bandwidth rate=1000000 placement=test
 	})
 }
 
+func TestDryRunOmitsIgnoredReports(t *testing.T) {
+	srv := newDocServer(t)
+	srv.serve(http.StatusOK, fixture(t, func(t *testing.T, doc map[string]any) {
+		setReports(t, doc, []reportSpec{
+			{target: "203.0.113.7/32", action: domain.PenaltyDrop},
+			{target: "198.51.100.9/32", action: domain.PenaltyReject},
+			{target: "192.0.2.5/32", action: domain.PenaltyLimitPktRate, rate: json.Number("250")},
+		})
+		report(t, doc, 1)["rule"] = "ignored-rule"
+	}))
+	u, stub, logs := newTestUpdaterCfg(t, srv, policyIgnoring(firewall.StanceReject))
+	stub.Placement = "test"
+
+	var out bytes.Buffer
+	if err := u.DryRun(context.Background(), &out); err != nil {
+		t.Fatalf("DryRun: %v", err)
+	}
+	want := `[
+  {
+    "targets": [
+      "203.0.113.7/32"
+    ],
+    "stance": "drop"
+  },
+  {
+    "targets": [
+      "192.0.2.5/32"
+    ],
+    "stance": "limit-pkt-rate",
+    "rate": 250
+  }
+]
+stance=drop rate=- placement=test
+stance=limit-pkt-rate rate=250 placement=test
+`
+	body, _ := splitDryRunHash(t, out.String())
+	if body != want {
+		t.Errorf("DryRun output = %q, want %q", body, want)
+	}
+	if strings.Contains(out.String(), "198.51.100.9") || strings.Contains(out.String(), "reject") {
+		t.Errorf("ignored report appears in the dry-run output: %q", out.String())
+	}
+	assertApplies(t, stub, nil)
+
+	logText := logs.String()
+	if n := strings.Count(logText, `"message":"ignored report"}`); n != 1 {
+		t.Errorf("logged %d ignored reports on stderr, want 1: %s", n, logText)
+	}
+	if !strings.Contains(logText, `"penalty":"reject"`) || !strings.Contains(logText, `"rule":"ignored-rule"`) || !strings.Contains(logText, `"target":"198.51.100.9/32"`) {
+		t.Errorf("ignored report is not logged with its rule, target and penalty: %s", logText)
+	}
+	for _, want := range []string{`"reports":3`, `"rules":2`, `"ignored":1`, `"skipped":0`} {
+		if !strings.Contains(logText, want) {
+			t.Errorf("dry-run summary does not contain %q: %s", want, logText)
+		}
+	}
+}
+
 func TestDryRunShowsTheEffectiveSets(t *testing.T) {
 	srv := newDocServer(t)
 	srv.serve(http.StatusOK, fixture(t, func(t *testing.T, doc map[string]any) {
 		report(t, doc, 0)["target"] = "203.0.113.0/24"
 	}))
 	u, stub, _ := newTestUpdaterCfg(t, srv, domain.NewPolicy(
-		mustPrefixes(t, "203.0.113.0/25"), true,
+		mustPrefixes(t, "203.0.113.0/25"), true, nil,
 	))
 	stub.Placement = "test"
 

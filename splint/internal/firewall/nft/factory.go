@@ -1,10 +1,12 @@
 package nft
 
 import (
+	"encoding/csv"
 	"fmt"
 	"net/netip"
 	"slices"
 	"strconv"
+	"strings"
 
 	flag "github.com/spf13/pflag"
 	"golang.org/x/sys/unix"
@@ -22,12 +24,15 @@ type Factory struct {
 	hook                      string
 	netns                     []string
 	ingressFlags, egressFlags scopeFlags
+	enforcePenalties          penaltyFilterFlags
+	ignorePenalties           penaltyFilterFlags
 
-	// The validated hook and enforcement scopes Open builds its
-	// drivers with.
-	hookValue Hook
-	ingress   Scope
-	egress    Scope
+	// The validated hook, enforcement scopes and Penalty filter Open
+	// and the compile policy build from.
+	hookValue        Hook
+	ingress          Scope
+	egress           Scope
+	ignoredPenalties []firewall.Stance
 }
 
 // scopeFlags is one direction's bound scope flags: the flag names
@@ -35,6 +40,15 @@ type Factory struct {
 type scopeFlags struct {
 	protos, ports, addrs          []string
 	protoFlag, portFlag, addrFlag string
+}
+
+// penaltyFilterFlags is one Penalty filter flag's bound state: the
+// flag name travels with the values so refused-value errors quote it.
+// Its custom pflag.Value keeps an explicitly empty occurrence visible
+// as an empty element instead of dropping it.
+type penaltyFilterFlags struct {
+	values []string
+	flag   string
 }
 
 var _ firewall.Factory = (*Factory)(nil)
@@ -48,6 +62,8 @@ func NewFactory() *Factory {
 		egressFlags: scopeFlags{
 			protoFlag: "--nft-egress-l4proto", portFlag: "--nft-egress-sport", addrFlag: "--nft-egress-saddr",
 		},
+		enforcePenalties: penaltyFilterFlags{flag: "--nft-enforce-penalties"},
+		ignorePenalties:  penaltyFilterFlags{flag: "--nft-ignore-penalties"},
 	}
 }
 
@@ -66,6 +82,8 @@ func (f *Factory) BindFlags(fs *flag.FlagSet) {
 	fs.StringSliceVar(&f.egressFlags.addrs, "nft-egress-saddr", nil, "egress scope source address or prefix (comma list or repeatable; default: all)")
 	fs.StringSliceVar(&f.egressFlags.ports, "nft-egress-sport", nil, "egress scope source port 1-65535 (comma list or repeatable; default: all)")
 	fs.StringSliceVar(&f.egressFlags.protos, "nft-egress-l4proto", []string{"tcp", "udp"}, "egress scope transport protocol: tcp or udp (comma list or repeatable)")
+	f.enforcePenalties.bind(fs, "penalty types enforced before merge: "+penaltyChoices+" (comma list or repeatable; default: all)")
+	f.ignorePenalties.bind(fs, "penalty types ignored before merge: "+penaltyChoices+" (comma list or repeatable; default: none)")
 }
 
 func (f *Factory) Validate() error {
@@ -89,8 +107,137 @@ func (f *Factory) Validate() error {
 	if err != nil {
 		return err
 	}
+	ignored, err := f.ignorePenalties.stances()
+	if err != nil {
+		return err
+	}
+	enforced, err := f.enforcePenalties.stances()
+	if err != nil {
+		return err
+	}
+	if len(ignored) > 0 && len(enforced) > 0 {
+		return fmt.Errorf("%s and %s are mutually exclusive", f.enforcePenalties.flag, f.ignorePenalties.flag)
+	}
+	if len(enforced) > 0 {
+		ignored = complementPenalties(enforced)
+	}
 	f.hookValue, f.ingress, f.egress = hook, ingress, egress
+	f.ignoredPenalties = ignored
 	return nil
+}
+
+// IgnoredPenalties is the normalized Penalty ignore set resolved by
+// Validate; nil ignores no Penalty.
+func (f *Factory) IgnoredPenalties() []firewall.Stance {
+	return slices.Clone(f.ignoredPenalties)
+}
+
+// penaltyStances is the closed Penalty vocabulary in canonical order.
+var penaltyStances = []firewall.Stance{
+	firewall.StanceDrop,
+	firewall.StanceReject,
+	firewall.StanceLimitPktRate,
+	firewall.StanceLimitBandwidth,
+	firewall.StanceLimitReqRate,
+}
+
+// penaltyChoices renders the closed vocabulary for flag help and
+// refused-value errors.
+var penaltyChoices = joinPenaltyChoices(penaltyStances)
+
+func joinPenaltyChoices(stances []firewall.Stance) string {
+	names := make([]string, len(stances))
+	for i, s := range stances {
+		names[i] = string(s)
+	}
+	if len(names) < 2 {
+		return strings.Join(names, "")
+	}
+	return strings.Join(names[:len(names)-1], ", ") + " or " + names[len(names)-1]
+}
+
+// bind registers the flag with fs, rendering like the other string-slice
+// flags while keeping this filter's values visible to validation.
+func (p *penaltyFilterFlags) bind(fs *flag.FlagSet, usage string) {
+	fl := fs.VarPF(p, strings.TrimPrefix(p.flag, "--"), "", usage)
+	// pflag only recognizes its built-in slice types' "[]" as a zero
+	// default; mark this empty default likewise so --help adds no
+	// bogus "(default [])".
+	fl.DefValue = ""
+}
+
+// Set parses one occurrence as a CSV list and appends it. Unlike
+// pflag's StringSlice, an empty occurrence appends an empty element so
+// validation refuses it even after another occurrence was accepted.
+func (p *penaltyFilterFlags) Set(val string) error {
+	values := []string{""}
+	if val != "" {
+		parsed, err := csv.NewReader(strings.NewReader(val)).Read()
+		if err != nil {
+			return err
+		}
+		values = parsed
+	}
+	p.values = append(p.values, values...)
+	return nil
+}
+
+// Type renders as "strings" in pflag help, like the other comma-list
+// flags.
+func (p *penaltyFilterFlags) Type() string { return "stringSlice" }
+
+// String mirrors pflag's slice rendering.
+func (p *penaltyFilterFlags) String() string {
+	var b strings.Builder
+	w := csv.NewWriter(&b)
+	if err := w.Write(p.values); err != nil {
+		return ""
+	}
+	w.Flush()
+	return "[" + strings.TrimSuffix(b.String(), "\n") + "]"
+}
+
+// stances accepts the closed Penalty vocabulary's exact lowercase names
+// - the report contract's five Penalty types - and returns the
+// deduplicated set in canonical order. Unknown or empty values are
+// refused naming the flag and the offending value.
+func (p penaltyFilterFlags) stances() ([]firewall.Stance, error) {
+	named := make(map[firewall.Stance]bool, len(p.values))
+	for _, v := range p.values {
+		s := firewall.Stance(v)
+		if !slices.Contains(penaltyStances, s) {
+			return nil, penaltyValueError(p.flag, v)
+		}
+		named[s] = true
+	}
+	return selectPenalties(func(s firewall.Stance) bool { return named[s] }), nil
+}
+
+// selectPenalties returns the Penalty types in canonical order for
+// which keep reports true.
+func selectPenalties(keep func(firewall.Stance) bool) []firewall.Stance {
+	var out []firewall.Stance
+	for _, s := range penaltyStances {
+		if keep(s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func penaltyValueError(flagName, value string) error {
+	return fmt.Errorf("%s: must be one of %s (got %q)", flagName, penaltyChoices, value)
+}
+
+// complementPenalties turns an explicit enforcement allowlist into the
+// ignored set: every Penalty type the allowlist leaves out, in
+// canonical order. Naming all five leaves no ignored Penalty.
+func complementPenalties(allowed []firewall.Stance) []firewall.Stance {
+	in := make(map[firewall.Stance]bool, len(allowed))
+	for _, s := range allowed {
+		in[s] = true
+	}
+	return selectPenalties(func(s firewall.Stance) bool { return !in[s] })
 }
 
 // parseScope resolves one direction's scope flags into its validated

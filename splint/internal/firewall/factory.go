@@ -21,6 +21,13 @@ type Factory interface {
 	// broken configuration loudly.
 	Validate() error
 
+	// IgnoredPenalties is the driver's normalized Penalty ignore set -
+	// the Penalty filter configured through its own flags, resolved by
+	// Validate. nil ignores no Penalty; the command hands the set to
+	// the compile policy so ignored Reports are removed before the
+	// merge.
+	IgnoredPenalties() []Stance
+
 	// Open expands the configured targeting into one driver instance
 	// per enforcement point - the points the engine iterates.
 	Open() ([]Point, error)
