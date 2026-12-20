@@ -3,13 +3,18 @@ package domain
 import (
 	"net/netip"
 	"slices"
+
+	"github.com/HT4w5/webmedkit/splint/internal/firewall"
 )
 
 // Policy is the compilation policy: the exclusion prefixes subtracted
-// from every report's Target, overriding every report. The zero Policy
-// keeps the always-on safety exclusions.
+// from every report's Target, overriding every report, and the
+// ignored-Penalty set the selected firewall driver's Penalty filter
+// removes before the merge. The zero Policy keeps the always-on safety
+// exclusions and ignores no Penalty.
 type Policy struct {
 	Exclude []netip.Prefix
+	ignored map[PenaltyAction]struct{}
 }
 
 // Safety exclusions in two tiers: loopback and link-local are always
@@ -30,11 +35,26 @@ var (
 	}
 )
 
-func NewPolicy(exclude []netip.Prefix, excludePrivate bool) Policy {
+// NewPolicy builds the compile policy from the exclusions and the
+// selected driver's normalized ignored-Penalty set; nil ignores none.
+func NewPolicy(exclude []netip.Prefix, excludePrivate bool, ignored []firewall.Stance) Policy {
 	if excludePrivate {
 		exclude = slices.Concat(privateExcluded, exclude)
 	}
-	return Policy{Exclude: exclude}
+	p := Policy{Exclude: exclude}
+	if len(ignored) > 0 {
+		p.ignored = make(map[PenaltyAction]struct{}, len(ignored))
+		for _, s := range ignored {
+			p.ignored[PenaltyAction(s)] = struct{}{}
+		}
+	}
+	return p
+}
+
+// ignores reports whether the Penalty filter removes action.
+func (p Policy) ignores(action PenaltyAction) bool {
+	_, ok := p.ignored[action]
+	return ok
 }
 
 // Subtract returns target's residual prefixes after the exclusions; a

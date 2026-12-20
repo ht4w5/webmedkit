@@ -129,9 +129,10 @@ func run(args []string, stdout, stderr io.Writer) (int, options) {
 	if err != nil {
 		return fail(stderr, err), opts
 	}
-	// Exclusions are subtracted compiler-side; the driver installs
-	// Targets verbatim.
-	policy := domain.NewPolicy(exclude, opts.excludePrivate)
+	// Exclusions and the selected driver's Penalty filter take effect
+	// compiler-side, before the merge; the driver installs Targets
+	// verbatim.
+	policy := domain.NewPolicy(exclude, opts.excludePrivate, factory.IgnoredPenalties())
 	fetcher, err := app.NewFetcher(opts.url,
 		app.WithTLS(opts.caFile, opts.certFile, opts.keyFile),
 		app.WithFetchTimeout(opts.fetchTimeout),

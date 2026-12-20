@@ -168,6 +168,37 @@ func TestFactoryValidations(t *testing.T) {
 			name: "the scopes may cover the same addresses: they are different directions",
 			args: []string{"--nft-ingress-daddr", "10.0.0.0/8", "--nft-egress-saddr", "10.0.0.0/16"},
 		},
+		{
+			name: "the ignore-penalties flag accepts comma lists and repeats",
+			args: []string{
+				"--nft-ignore-penalties", "drop,reject",
+				"--nft-ignore-penalties", "limit-pkt-rate",
+			},
+		},
+		{
+			name: "all five penalty types are accepted as ignored",
+			args: []string{"--nft-ignore-penalties", "drop,reject,limit-pkt-rate,limit-bandwidth,limit-req-rate"},
+		},
+		{
+			name:    "an unknown penalty type is refused",
+			args:    []string{"--nft-ignore-penalties", "throttle"},
+			wantErr: `--nft-ignore-penalties: must be one of drop, reject, limit-pkt-rate, limit-bandwidth or limit-req-rate (got "throttle")`,
+		},
+		{
+			name:    "an uppercase penalty type is refused",
+			args:    []string{"--nft-ignore-penalties", "DROP"},
+			wantErr: `--nft-ignore-penalties: must be one of drop, reject, limit-pkt-rate, limit-bandwidth or limit-req-rate (got "DROP")`,
+		},
+		{
+			name:    "an empty penalty entry is refused",
+			args:    []string{"--nft-ignore-penalties", "drop,,reject"},
+			wantErr: `--nft-ignore-penalties: must be one of drop, reject, limit-pkt-rate, limit-bandwidth or limit-req-rate (got "")`,
+		},
+		{
+			name:    "an explicitly empty ignore-penalties value is refused",
+			args:    []string{"--nft-ignore-penalties", ""},
+			wantErr: `--nft-ignore-penalties: must be one of drop, reject, limit-pkt-rate, limit-bandwidth or limit-req-rate (got "")`,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -187,6 +218,71 @@ func TestFactoryValidations(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ignoredOf parses args through the factory's flag group, validates,
+// and returns the exposed normalized ignored-penalty set.
+func ignoredOf(t *testing.T, args ...string) []firewall.Stance {
+	t.Helper()
+	f := newTestFactory(t, args...)
+	if err := f.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	return f.IgnoredPenalties()
+}
+
+func TestFactoryIgnorePenaltiesNormalizesTheSet(t *testing.T) {
+	t.Run("omitting the flag ignores no penalty", func(t *testing.T) {
+		if got := ignoredOf(t); len(got) != 0 {
+			t.Errorf("IgnoredPenalties() = %v, want none", got)
+		}
+	})
+
+	t.Run("comma lists and repeats accumulate into one set", func(t *testing.T) {
+		got := ignoredOf(t, "--nft-ignore-penalties", "drop,reject", "--nft-ignore-penalties", "limit-pkt-rate")
+		want := []firewall.Stance{firewall.StanceDrop, firewall.StanceReject, firewall.StanceLimitPktRate}
+		if !slices.Equal(got, want) {
+			t.Errorf("IgnoredPenalties() = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("the set is normalized regardless of stated order", func(t *testing.T) {
+		got := ignoredOf(t, "--nft-ignore-penalties", "limit-pkt-rate,reject,drop")
+		want := []firewall.Stance{firewall.StanceDrop, firewall.StanceReject, firewall.StanceLimitPktRate}
+		if !slices.Equal(got, want) {
+			t.Errorf("IgnoredPenalties() = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("duplicate values deduplicate silently", func(t *testing.T) {
+		got := ignoredOf(t, "--nft-ignore-penalties", "drop,drop,reject,drop")
+		want := []firewall.Stance{firewall.StanceDrop, firewall.StanceReject}
+		if !slices.Equal(got, want) {
+			t.Errorf("IgnoredPenalties() = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("naming all five is valid and exposes the whole vocabulary", func(t *testing.T) {
+		got := ignoredOf(t, "--nft-ignore-penalties", "limit-req-rate,limit-bandwidth,limit-pkt-rate,reject,drop")
+		want := []firewall.Stance{
+			firewall.StanceDrop,
+			firewall.StanceReject,
+			firewall.StanceLimitPktRate,
+			firewall.StanceLimitBandwidth,
+			firewall.StanceLimitReqRate,
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("IgnoredPenalties() = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("limit-req-rate is a valid ignored penalty type", func(t *testing.T) {
+		got := ignoredOf(t, "--nft-ignore-penalties", "limit-req-rate")
+		want := []firewall.Stance{firewall.StanceLimitReqRate}
+		if !slices.Equal(got, want) {
+			t.Errorf("IgnoredPenalties() = %v, want %v", got, want)
+		}
+	})
 }
 
 func TestFactoryOpensItsEnforcementPoints(t *testing.T) {
@@ -276,6 +372,7 @@ func TestFactoryFlagGroup(t *testing.T) {
 	want := []string{
 		"nft-egress-l4proto", "nft-egress-saddr", "nft-egress-sport",
 		"nft-hook",
+		"nft-ignore-penalties",
 		"nft-ingress-daddr", "nft-ingress-dport", "nft-ingress-l4proto",
 		"nft-netns",
 	}

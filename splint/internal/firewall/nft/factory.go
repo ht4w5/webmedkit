@@ -22,12 +22,18 @@ type Factory struct {
 	hook                      string
 	netns                     []string
 	ingressFlags, egressFlags scopeFlags
+	ignorePenalties           []string
+	// ignorePenaltiesFlag records whether --nft-ignore-penalties was
+	// set, so an explicitly empty value is refused rather than read
+	// as unset.
+	ignorePenaltiesFlag *flag.Flag
 
-	// The validated hook and enforcement scopes Open builds its
-	// drivers with.
-	hookValue Hook
-	ingress   Scope
-	egress    Scope
+	// The validated hook, enforcement scopes and Penalty filter Open
+	// and the compile policy build from.
+	hookValue        Hook
+	ingress          Scope
+	egress           Scope
+	ignoredPenalties []firewall.Stance
 }
 
 // scopeFlags is one direction's bound scope flags: the flag names
@@ -66,6 +72,8 @@ func (f *Factory) BindFlags(fs *flag.FlagSet) {
 	fs.StringSliceVar(&f.egressFlags.addrs, "nft-egress-saddr", nil, "egress scope source address or prefix (comma list or repeatable; default: all)")
 	fs.StringSliceVar(&f.egressFlags.ports, "nft-egress-sport", nil, "egress scope source port 1-65535 (comma list or repeatable; default: all)")
 	fs.StringSliceVar(&f.egressFlags.protos, "nft-egress-l4proto", []string{"tcp", "udp"}, "egress scope transport protocol: tcp or udp (comma list or repeatable)")
+	fs.StringSliceVar(&f.ignorePenalties, "nft-ignore-penalties", nil, "penalty types ignored before merge: drop, reject, limit-pkt-rate, limit-bandwidth or limit-req-rate (comma list or repeatable; default: none)")
+	f.ignorePenaltiesFlag = fs.Lookup("nft-ignore-penalties")
 }
 
 func (f *Factory) Validate() error {
@@ -89,8 +97,62 @@ func (f *Factory) Validate() error {
 	if err != nil {
 		return err
 	}
+	ignored, err := parsePenalties("--nft-ignore-penalties", f.ignorePenalties, f.ignorePenaltiesFlag != nil && f.ignorePenaltiesFlag.Changed)
+	if err != nil {
+		return err
+	}
 	f.hookValue, f.ingress, f.egress = hook, ingress, egress
+	f.ignoredPenalties = ignored
 	return nil
+}
+
+// IgnoredPenalties is the normalized Penalty ignore set resolved by
+// Validate; nil ignores no Penalty.
+func (f *Factory) IgnoredPenalties() []firewall.Stance {
+	return slices.Clone(f.ignoredPenalties)
+}
+
+// penaltyStances is the closed Penalty vocabulary in canonical order.
+var penaltyStances = []firewall.Stance{
+	firewall.StanceDrop,
+	firewall.StanceReject,
+	firewall.StanceLimitPktRate,
+	firewall.StanceLimitBandwidth,
+	firewall.StanceLimitReqRate,
+}
+
+// parsePenalties accepts the closed Penalty vocabulary's exact
+// lowercase names - the report contract's five Penalty types - and
+// returns the deduplicated set in canonical order. An explicitly set
+// flag with no values is refused instead of read as unset.
+func parsePenalties(flagName string, values []string, explicitlySet bool) ([]firewall.Stance, error) {
+	if len(values) == 0 {
+		if explicitlySet {
+			return nil, penaltyValueError(flagName, "")
+		}
+		return nil, nil
+	}
+	named := make(map[firewall.Stance]bool, len(values))
+	for _, v := range values {
+		s := firewall.Stance(v)
+		switch s {
+		case firewall.StanceDrop, firewall.StanceReject, firewall.StanceLimitPktRate, firewall.StanceLimitBandwidth, firewall.StanceLimitReqRate:
+			named[s] = true
+		default:
+			return nil, penaltyValueError(flagName, v)
+		}
+	}
+	out := make([]firewall.Stance, 0, len(named))
+	for _, s := range penaltyStances {
+		if named[s] {
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+
+func penaltyValueError(flagName, value string) error {
+	return fmt.Errorf("%s: must be one of drop, reject, limit-pkt-rate, limit-bandwidth or limit-req-rate (got %q)", flagName, value)
 }
 
 // parseScope resolves one direction's scope flags into its validated
